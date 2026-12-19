@@ -1,0 +1,649 @@
+openapi: 3.1.0
+info:
+  title: CADE v3 Unified Evaluate API
+  version: 3.0.0-a1
+  summary: One decisioning surface, POST /v3/evaluate, for every payment rail.
+  description: |
+    CADE recommends; the issuer authorizes. Every normative recommendation (APPROVE, DENY,
+    CHALLENGE, REVIEW) is returned as HTTP 200. Transport and protocol errors use 4xx/5xx with
+    the error schema and are never recommendations.
+
+    The tenant is derived server-side from the authenticated credential. No schema in this
+    document carries a tenant field, and a client-supplied `tenant_id` or `tenantId` is refused.
+
+    Scope of this version (A1, slice 1): only `POST /v3/evaluate`. Lifecycle endpoints,
+    persistent stores and diagnostic detail are not part of this contract yet.
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+servers:
+  - url: https://{host}
+    description: The deployment origin is not fixed by this contract.
+    variables:
+      host:
+        default: cade.invalid
+        description: Host of the deployment.
+security:
+  - bearerAuth: []
+tags:
+  - name: Evaluate
+    description: Unified decisioning surface for all payment rails.
+paths:
+  /v3/evaluate:
+    post:
+      tags: [Evaluate]
+      operationId: evaluate
+      summary: Evaluate one payment action against a mandate and return a recommendation.
+      description: |
+        Only `operation: EVALUATE` is accepted here; the other valid operation values return 422
+        `API.OPERATION_UNSUPPORTED`. The request must be `application/json` and at most 65536
+        bytes. Replaying an `idempotency_key` with an identical protected request returns the
+        original committed response without re-evaluating, with `Idempotent-Replayed: true`.
+
+        Idempotency states per (tenant, key): IN_PROGRESS while evaluating, then COMMITTED (any
+        recommendation; replayed as 200) or FAILED. FAILED is terminal: when the runtime produced a
+        decision that could not be committed, its reservation and effect authority are released
+        and the key is pinned to that 500 `API.INTERNAL` response, which is replayed with
+        `Idempotent-Replayed: true` for the same request. The runtime never evaluates twice for
+        one key. When the failure happens before the runtime produced a decision, the key is freed
+        and a retry evaluates. A different request under a used key is 409 in every state.
+
+        The rail payload is validated against a strict per-type schema (`PixPayload`,
+        `CardPayload`) before the adapter runs; violations are 422 `ADAPTER.INVALID_PAYLOAD` with
+        field `details`.
+        Other paths on the server answer 404 `API.ROUTE_NOT_FOUND`; other methods on this path
+        answer 405 `API.METHOD_NOT_ALLOWED` with `Allow: POST`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EvaluateRequest'
+            examples:
+              pixApprove:
+                summary: PIX transfer within the mandate
+                value:
+                  api_version: '3'
+                  transaction_id: tx-2026-10-14-0001
+                  operation: EVALUATE
+                  resource: mandates/auth-7f3a
+                  payment:
+                    type: PIX
+                    payload:
+                      transactionId: tx-2026-10-14-0001
+                      principalSubject: principal:1
+                      agentSubject: agent:procurement-01
+                      pixKey: contato@example.com
+                      amount: 100
+                      beneficiaryName: Loja Exemplo
+                      merchantMcc: '5411'
+                  idempotency_key: idem-2026-10-14-0001
+                  agent_identity:
+                    scheme: EXAMPLE
+                    issuer: issuer.example
+                    identifier: agent:procurement-01
+                  correlation_id: order-5521
+                  evidence:
+                    - evidence_id: ev-0001
+                      type: RUNTIME_ASSURANCE
+                      source: client-runtime
+                      subject: agent:procurement-01
+                      assurance: HIGH
+                      observed_at: '2026-10-14T10:00:00.000Z'
+                      value: 95
+              pixDeny:
+                summary: PIX transfer above the per-transaction limit of the mandate
+                value:
+                  api_version: '3'
+                  transaction_id: tx-2026-10-14-0002
+                  operation: EVALUATE
+                  resource: mandates/auth-7f3a
+                  payment:
+                    type: PIX
+                    payload:
+                      transactionId: tx-2026-10-14-0002
+                      principalSubject: principal:1
+                      agentSubject: agent:procurement-01
+                      pixKey: contato@example.com
+                      amount: 700
+                      beneficiaryName: Loja Exemplo
+                      merchantMcc: '5411'
+                  idempotency_key: idem-2026-10-14-0002
+                  agent_identity:
+                    scheme: EXAMPLE
+                    issuer: issuer.example
+                    identifier: agent:procurement-01
+      responses:
+        '200':
+          description: |
+            A normative recommendation. This status is used for APPROVE, DENY, CHALLENGE and
+            REVIEW alike. The `Idempotent-Replayed` header is present only on a replay.
+            `adapter_warnings` never changes the recommendation.
+          headers:
+            Idempotent-Replayed:
+              description: >-
+                Present with value `true` when the body is the stored response of an earlier
+                identical request. The authority was not consumed again and `trace_id` is the
+                original one.
+              schema:
+                type: string
+                const: 'true'
+            Cache-Control:
+              description: Always `no-store` on the node:http binding.
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EvaluateResponse'
+              examples:
+                approve:
+                  summary: APPROVE for the pixApprove request
+                  value:
+                    api_version: '3'
+                    trace_id: 0ec00142-738e-4b14-bbf5-b01c7375ef00
+                    transaction_id: tx-2026-10-14-0001
+                    correlation_id: order-5521
+                    recommendation: APPROVE
+                    reason_codes: [CADE_OK]
+                    requirements: []
+                    explanation: Action is within delegated authority and current policy.
+                    adapter_warnings: []
+                    effect_authority:
+                      effect_authority_id: 87e8df4c-ea30-4610-8e0d-47b530f013d8
+                      expires_at: '2026-10-14T10:03:09.789Z'
+                    proof:
+                      action_digest: caa5cadab0d43c1063813ff1b69b27c45a949502d4300419f79af3eeba2429e6
+                      request_digest: 3ef334853673166ebd0af1afbfa536192b422fee470a8e60f048b2ac28ca8149
+                      policy_id: tenant-default
+                      policy_version: 1.0.0
+                    runtime:
+                      api_version: '3'
+                      runtime_version: 3.0.0-a1
+                      adapter_id: cade.adapter.pix
+                      adapter_version: 1.0.0
+                      source_protocol: BCB_PIX_EMV_V2
+                    total_duration_ms: 15
+                deny:
+                  summary: DENY for the pixDeny request (still HTTP 200)
+                  value:
+                    api_version: '3'
+                    trace_id: 27ddc3ef-23ed-4c7f-a5e8-8b53e0e540f7
+                    transaction_id: tx-2026-10-14-0002
+                    recommendation: DENY
+                    reason_codes: [TX_LIMIT]
+                    requirements: []
+                    explanation: Authority invariant failed.
+                    adapter_warnings: []
+                    proof:
+                      action_digest: b1c57fc111722c16db7792f040de0e50a5af2eba229ebd712edb92c2b0f46f7b
+                      request_digest: 6cb6f8fcfa6b8bbde8adb4907db14706e5ace0d323fcc8861a1bdd15cf670dbe
+                      policy_id: tenant-default
+                      policy_version: 1.0.0
+                    runtime:
+                      api_version: '3'
+                      runtime_version: 3.0.0-a1
+                      adapter_id: cade.adapter.pix
+                      adapter_version: 1.0.0
+                      source_protocol: BCB_PIX_EMV_V2
+                    total_duration_ms: 1
+        '400':
+          description: |
+            Invalid request. `error.code` is one of `API.INVALID_REQUEST` (schema violations,
+            `details` lists each path), `API.SERVER_OWNED_FIELD` (`tenant_id` or `tenantId` at
+            top level or inside `payment.payload`), `API.TRANSACTION_ID_MISMATCH`
+            (`payment.payload.transactionId` differs from `transaction_id`) or
+            `API.MALFORMED_JSON` (body is not parseable JSON).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                api_version: '3'
+                trace_id: 5b0f2c1e-8d63-4a6f-9d0e-2d1c6f7a3b11
+                error:
+                  code: API.INVALID_REQUEST
+                  message: The request is not a valid evaluate envelope.
+                  details:
+                    - path: idempotency_key
+                      message: Must match ^[A-Za-z0-9._:-]{8,128}$.
+        '401':
+          description: Missing or invalid credential. `error.code` is `API.UNAUTHENTICATED`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '404':
+          description: |
+            `error.code` is `RESOURCE.NOT_FOUND`. An unknown mandate and a mandate owned by
+            another tenant produce identical responses (apart from `trace_id`), so existence
+            cannot be probed across tenants. Unrouted paths on the server answer 404
+            `API.ROUTE_NOT_FOUND`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                api_version: '3'
+                trace_id: 9c1e0d5a-3b7f-4e2a-8f6d-0a4b9c2e7d10
+                error:
+                  code: RESOURCE.NOT_FOUND
+                  message: The requested resource was not found.
+        '405':
+          description: Method other than POST. `error.code` is `API.METHOD_NOT_ALLOWED`.
+          headers:
+            Allow:
+              description: Always `POST`.
+              schema:
+                type: string
+                const: POST
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '409':
+          description: |
+            `error.code` is `API.IDEMPOTENCY_CONFLICT` (the key was used with a different
+            protected request), `API.IDEMPOTENCY_IN_PROGRESS` (a request with this key is still
+            being evaluated; retry later) or `API.TENANT_NOT_CONFIGURED` (the tenant has no
+            runtime policy). A 409 never consumes authority.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '413':
+          description: |
+            Body larger than 65536 bytes, declared or streamed (chunked). `error.code` is
+            `API.PAYLOAD_TOO_LARGE`. The server stops reading at the limit and closes the
+            connection.
+          headers:
+            Connection:
+              description: Always `close`.
+              schema:
+                type: string
+                const: close
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '415':
+          description: Content-Type is not `application/json`. `error.code` is `API.UNSUPPORTED_MEDIA_TYPE`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+        '422':
+          description: |
+            The envelope is valid but cannot be processed. `error.code` is
+            `API.OPERATION_UNSUPPORTED` (operation other than EVALUATE),
+            `ADAPTER.UNSUPPORTED_PAYMENT_TYPE` (payment.type is not PIX or CARD; matched exactly),
+            `ADAPTER.INVALID_PAYLOAD` (payload violates the strict `PixPayload` / `CardPayload`
+            schema, with `details` per field; the mandate restricts merchant categories and
+            `payment.payload.merchantMcc` is absent; or the adapter rejected the payload without
+            a more specific code) or an adapter-specific code, for PIX one of `PIX.INVALID_KEY`,
+            `PIX.INVALID_EMV_PAYLOAD`, `PIX.CRC_MISSING`, `PIX.CRC_MISMATCH`,
+            `PIX.QR_KEY_MISMATCH`, `PIX.QR_AMOUNT_MISMATCH`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+              example:
+                api_version: '3'
+                trace_id: 1d4c7e2b-6a90-4f3d-b8e5-7c0a2f9d1e44
+                error:
+                  code: ADAPTER.INVALID_PAYLOAD
+                  message: payment.payload is not valid for this payment type.
+                  details:
+                    - path: payment.payload.beneficiaryName
+                      message: Required field is missing.
+        '500':
+          description: |
+            Internal failure. `error.code` is `API.INTERNAL`; no internal detail is returned.
+            If the key is pinned to FAILED (see above), the same request replays this response
+            with `Idempotent-Replayed: true`.
+          headers:
+            Idempotent-Replayed:
+              description: Present with value `true` when the body is the stored failure of an earlier identical request.
+              schema:
+                type: string
+                const: 'true'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorBody'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: |
+        Credential that the host resolves to a tenant. The tenant is never read from the request
+        body. The mapping from credential to tenant is host configuration.
+  schemas:
+    EvaluateRequest:
+      type: object
+      additionalProperties: false
+      required: [api_version, transaction_id, operation, resource, payment, idempotency_key, agent_identity]
+      properties:
+        api_version:
+          type: string
+          const: '3'
+        transaction_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          pattern: '^[^\u0000-\u001f\u007f]+$'
+          description: No control characters. Must equal `payment.payload.transactionId`.
+        operation:
+          type: string
+          enum: [CREATE, UPDATE, EVALUATE, SUSPEND, REACTIVATE, REVOKE]
+          description: Only EVALUATE is accepted at this endpoint; the others return 422.
+        resource:
+          type: string
+          maxLength: 256
+          pattern: '^mandates/[A-Za-z0-9._:-]{1,128}$'
+          description: The mandate to evaluate against.
+        payment:
+          $ref: '#/components/schemas/Payment'
+        idempotency_key:
+          type: string
+          pattern: '^[A-Za-z0-9._:-]{8,128}$'
+        agent_identity:
+          $ref: '#/components/schemas/AgentIdentity'
+        correlation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        attempted_at:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: >-
+            ISO-8601 instant with a timezone. Caller-supplied time is untrusted; the runtime
+            applies its own clock-skew check.
+        evidence:
+          type: array
+          maxItems: 32
+          items:
+            $ref: '#/components/schemas/Evidence'
+          description: Evaluative evidence only. Authoritative evidence is never accepted from clients.
+    Payment:
+      type: object
+      additionalProperties: false
+      required: [type, payload]
+      properties:
+        type:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: >-
+            Routes interoperability only. Matched exactly against registered adapters (PIX, CARD);
+            anything else returns 422 ADAPTER.UNSUPPORTED_PAYMENT_TYPE.
+        payload:
+          description: Rail payload. The schema depends on `type`.
+          oneOf:
+            - $ref: '#/components/schemas/PixPayload'
+            - $ref: '#/components/schemas/CardPayload'
+    AgentIdentity:
+      type: object
+      additionalProperties: false
+      required: [scheme, issuer, identifier]
+      description: Presented identity, resolved server-side against the tenant's known subjects.
+      properties:
+        scheme: { type: string, minLength: 1, maxLength: 256 }
+        issuer: { type: string, minLength: 1, maxLength: 256 }
+        identifier: { type: string, minLength: 1, maxLength: 256 }
+        version: { type: string, minLength: 1, maxLength: 256 }
+    Evidence:
+      type: object
+      additionalProperties: false
+      required: [evidence_id, type, source, subject, assurance, observed_at, value]
+      properties:
+        evidence_id: { type: string, minLength: 1, maxLength: 256 }
+        type: { type: string, minLength: 1, maxLength: 256 }
+        source: { type: string, minLength: 1, maxLength: 256 }
+        subject: { type: string, minLength: 1, maxLength: 256 }
+        assurance:
+          type: string
+          enum: [HIGH, MEDIUM, LOW, UNKNOWN]
+        observed_at:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: ISO-8601 instant with a timezone.
+        issued_at:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: ISO-8601 instant with a timezone.
+        valid_until:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: ISO-8601 instant with a timezone.
+        scope:
+          type: string
+          const: EVALUATIVE
+          description: Optional. Any other value is refused with 400; the server always records EVALUATIVE.
+        value:
+          description: Any JSON value. Non-numeric or non-finite values fail closed in the runtime.
+    Text:
+      type: string
+      minLength: 1
+      maxLength: 256
+      pattern: '\S'
+      description: Non-empty (not only whitespace), at most 256 characters.
+    Mcc:
+      type: string
+      pattern: '^[0-9]{4}$'
+    PixPayload:
+      type: object
+      additionalProperties: false
+      description: |
+        PIX payload. A `tenantId` or `tenant_id` property is refused with 400
+        API.SERVER_OWNED_FIELD; any other unknown property, including `attemptedAt` and
+        `nightLimit`, is refused with 422 ADAPTER.INVALID_PAYLOAD. The attempt time is the
+        envelope `attempted_at` only. When the mandate restricts merchant categories,
+        `merchantMcc` is required (422 otherwise).
+      required: [transactionId, principalSubject, agentSubject, pixKey, amount, beneficiaryName]
+      properties:
+        transactionId:
+          $ref: '#/components/schemas/Text'
+          description: Must equal the envelope transaction_id.
+        principalSubject: { $ref: '#/components/schemas/Text' }
+        agentSubject: { $ref: '#/components/schemas/Text' }
+        pixKey:
+          $ref: '#/components/schemas/Text'
+          description: >-
+            CPF, CNPJ, e-mail, phone or EVP key. An unrecognized key returns 422 PIX.INVALID_KEY.
+        keyType:
+          type: string
+          enum: [CPF, CNPJ, EMAIL, PHONE, EVP]
+          description: When present the detected key type must match, otherwise 422 PIX.INVALID_KEY.
+        amount:
+          type: number
+          exclusiveMinimum: 0
+          multipleOf: 0.01
+          description: BRL in decimal units, finite, greater than 0, at most 2 decimals (for example 150.50).
+        beneficiaryName:
+          $ref: '#/components/schemas/Text'
+          description: Matched against the mandate's allowed merchants.
+        beneficiaryCity: { $ref: '#/components/schemas/Text' }
+        txid: { $ref: '#/components/schemas/Text' }
+        emvQrCode:
+          type: string
+          minLength: 1
+          maxLength: 512
+          description: >-
+            Optional BR Code. When present it must be well formed, carry a valid CRC16 and match
+            the Pix key and amount, otherwise 422 with the matching PIX.* code.
+        merchantMcc: { $ref: '#/components/schemas/Mcc' }
+        purpose: { $ref: '#/components/schemas/Text' }
+    CardPayload:
+      type: object
+      additionalProperties: false
+      description: |
+        CARD payload. A `tenantId` or `tenant_id` property is refused with 400
+        API.SERVER_OWNED_FIELD; any other unknown property is refused with 422
+        ADAPTER.INVALID_PAYLOAD, as is a payload failing the adapter syntax check. When the
+        mandate restricts merchant categories, `merchantMcc` is required (422 otherwise).
+      required: [transactionId, principalSubject, agentSubject, card, amountMinor, currency, merchantName]
+      properties:
+        transactionId:
+          $ref: '#/components/schemas/Text'
+          description: Must equal the envelope transaction_id.
+        principalSubject: { $ref: '#/components/schemas/Text' }
+        agentSubject: { $ref: '#/components/schemas/Text' }
+        card:
+          type: object
+          additionalProperties: false
+          required: [scheme, tokenType, panMasked]
+          properties:
+            scheme:
+              type: string
+              enum: [MASTERCARD, VISA, AMEX, ELO, DISCOVER, JCB, UNKNOWN]
+            tokenType:
+              type: string
+              enum: [FPAN, DPAN, NETWORK_TOKEN]
+            panMasked:
+              type: string
+              minLength: 1
+              maxLength: 32
+              description: 'Masked PAN, for example 4111********1111.'
+            token: { $ref: '#/components/schemas/Text' }
+            cardholderName: { $ref: '#/components/schemas/Text' }
+            expirationMonth: { type: [string, integer] }
+            expirationYear: { type: [string, integer] }
+            tokenRequestorId: { $ref: '#/components/schemas/Text' }
+            tokenAssuranceLevel: { type: number }
+        amountMinor:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+          description: Amount in minor units; a positive safe integer.
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        merchantName:
+          $ref: '#/components/schemas/Text'
+          description: Matched against the mandate's allowed merchants.
+        merchantId: { $ref: '#/components/schemas/Text' }
+        merchantMcc: { $ref: '#/components/schemas/Mcc' }
+        threeDs:
+          type: object
+          additionalProperties: false
+          required: [protocolVersion, eci]
+          description: >-
+            Shape is validated, but a self-asserted ECI or CAVV is not proof; assurance is raised
+            only when the host's cryptogram verifier confirms it. ECI 02 and 05 require `cavv`
+            or `authenticationValue`.
+          properties:
+            protocolVersion: { type: string, pattern: '^\d+\.\d+\.\d+$' }
+            eci: { type: string, enum: ['00', '01', '02', '05', '06', '07'] }
+            cavv: { $ref: '#/components/schemas/Text' }
+            dsTransID: { $ref: '#/components/schemas/Text' }
+            threeDSServerTransID: { $ref: '#/components/schemas/Text' }
+            acsTransID: { $ref: '#/components/schemas/Text' }
+            authenticationValue: { $ref: '#/components/schemas/Text' }
+            transStatus: { type: string, enum: [Y, A, N, U, R, C] }
+        threeRi:
+          type: object
+          additionalProperties: false
+          required: [threeRIInd]
+          properties:
+            threeRIInd: { type: string, minLength: 1, maxLength: 8, description: '01 recurring, 02 installment, 11 agentic MIT.' }
+            recurringFrequency: { type: number }
+            recurringExpiry: { type: string, minLength: 1, maxLength: 64 }
+        delegationGrantId: { $ref: '#/components/schemas/Text' }
+        intentId: { $ref: '#/components/schemas/Text' }
+    EvaluateResponse:
+      type: object
+      required: [api_version, trace_id, transaction_id, recommendation, reason_codes, requirements, explanation, adapter_warnings, proof, runtime, total_duration_ms]
+      description: >-
+        A recommendation, never an authorization. No risk score, evaluative state, authority
+        internals or stage timings are returned.
+      properties:
+        api_version: { type: string, const: '3' }
+        trace_id:
+          type: string
+          description: Fresh random id per evaluation; a replay returns the original.
+        transaction_id: { type: string }
+        correlation_id: { type: string }
+        recommendation:
+          type: string
+          enum: [APPROVE, DENY, CHALLENGE, REVIEW]
+        reason_codes:
+          type: array
+          items: { type: string }
+        requirements:
+          type: array
+          items: { type: string }
+        explanation: { type: string }
+        adapter_warnings:
+          type: array
+          items: { type: string }
+          description: >-
+            Warnings raised by the rail adapter (for PIX, `PIX.BCB_NIGHT_LIMIT_EXCEEDED` when the
+            envelope `attempted_at` falls in the night window above the night limit).
+            Informational; they never change the recommendation.
+        case_id:
+          type: string
+          description: Present when CHALLENGE or REVIEW opened a case.
+        effect_authority:
+          type: object
+          description: Present only on APPROVE.
+          required: [effect_authority_id, expires_at]
+          properties:
+            effect_authority_id: { type: string }
+            expires_at: { type: string }
+        proof:
+          type: object
+          required: [action_digest, request_digest, policy_id, policy_version]
+          properties:
+            action_digest:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+            request_digest:
+              type: string
+              pattern: '^[0-9a-f]{64}$'
+              description: >-
+                SHA-256 over operation, resource, payment.type, the validated payload,
+                agent_identity, attempted_at and evidence. Excludes idempotency_key, correlation_id
+                and anything the adapter derives from the clock, so an identical retry replays.
+            policy_id: { type: string }
+            policy_version: { type: string }
+        runtime:
+          type: object
+          required: [api_version, runtime_version, adapter_id, adapter_version, source_protocol]
+          properties:
+            api_version: { type: string, const: '3' }
+            runtime_version: { type: string }
+            adapter_id: { type: string }
+            adapter_version: { type: string }
+            source_protocol: { type: string }
+        total_duration_ms:
+          type: number
+          minimum: 0
+    ErrorBody:
+      type: object
+      required: [api_version, trace_id, error]
+      properties:
+        api_version: { type: string, const: '3' }
+        trace_id: { type: string }
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              examples: [API.INVALID_REQUEST, RESOURCE.NOT_FOUND]
+            message: { type: string }
+            details:
+              type: array
+              description: On 400 field errors and on 422 ADAPTER.INVALID_PAYLOAD schema errors.
+              items:
+                type: object
+                required: [path, message]
+                properties:
+                  path: { type: string }
+                  message: { type: string }
